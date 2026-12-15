@@ -294,9 +294,7 @@ init() {
     die "old storage found in $config; export the bans and set up a clean installation"
   fi
   if [[ -e $unit || -L $unit ]]; then
-    if ! [[ -f $unit && ! -L $unit ]] || ! grep -Fxq -- "ExecStart=$script reload" "$unit"; then
-      die "unexpected contents in $unit; refusing to overwrite it"
-    fi
+    [[ -f $unit && ! -L $unit ]] || die "$unit is not a regular file; refusing to overwrite it"
   else
     tables=$(nft list tables)
     if grep -Fxq "table $nft_table" <<<"$tables"; then

@@ -72,15 +72,15 @@ sudo systemctl start nfban
   `/etc/nfban/allow.txt` and makes `/etc/nfban` readable by all users (this
   also fixes installs made by older versions, which created it readable by root
   only);
-- writes `/etc/systemd/system/nfban.service`, replacing a unit written by an
-  older version for the same script;
+- writes `/etc/systemd/system/nfban.service`, replacing an existing unit (for
+  example, one written by an older version or for another script path);
 - enables the unit without starting it.
 
 `init` can be run again safely. It refuses to continue if:
 
 - the script or a directory above it is not owned by root or is writable by
   others;
-- the unit file exists but was not written by nfban for this script path;
+- the unit path exists but is not a regular file (for example, a symlink);
 - an `inet nfban` table already exists before the unit is installed;
 - storage from an older layout (`bans`, `blocked.nft`, `table.nft`) is present
   in `/etc/nfban`.
