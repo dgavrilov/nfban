@@ -120,7 +120,7 @@ run next.
 | `block [add] --batch`      | Ban addresses and subnets read from stdin                 |
 | `block rm <IPv4\|CIDR>`    | Remove an exact ban, live and on disk (alias: `remove`)   |
 | `block rm --batch`         | Remove exact bans read from stdin                         |
-| `block rm --dedupe`        | Remove hosts covered by saved subnets                     |
+| `block prune [--dry-run]`  | Remove bans covered by saved subnets or the allowlist     |
 | `block list`               | Print saved bans in numeric order (no root needed)        |
 | `allow [add] <IPv4\|CIDR>` | Allowlist an address or subnet, live and on disk          |
 | `allow [add] --batch`      | Allowlist addresses and subnets read from stdin           |
@@ -146,7 +146,8 @@ sudo nfban block add 198.51.100.0/24
 sudo nfban block add --batch < bans.txt
 sudo nfban block rm 192.0.2.10
 sudo nfban block rm --batch < unbans.txt
-sudo nfban block rm --dedupe
+nfban block prune --dry-run
+sudo nfban block prune
 sudo nfban allow add 198.51.100.42
 sudo nfban allow rm 198.51.100.42
 nfban check 198.51.100.42
@@ -170,9 +171,19 @@ sudo nfban self-update
 - A host inside a saved subnet is not banned again: `block add` reports the
   covering subnet and only restores it in the live set if it is missing. Hosts
   saved before their subnet was added stay in the host files until
-  `nfban block rm --dedupe` removes them from the live set and the host files.
+  `nfban block prune` removes them from the live set and the host files.
   It first restores the covering subnets in the live set if they are missing,
   so the hosts stay banned throughout.
+- `nfban block prune` also removes saved hosts that an allowlist entry
+  (an exact address or a subnet) covers, and saved banned subnets that one
+  allowlist entry fully covers, because such bans have no effect. A banned
+  subnet covered only by several adjacent allowlist entries is kept. It first
+  restores the covering allowlist entries in the live set if they are missing,
+  so the addresses are not blocked at any point. If the allowlist entry is
+  removed later, these addresses are no longer banned.
+- `nfban block prune --dry-run` changes nothing and needs no root. It prints
+  how many bans `prune` would remove and lists each one with its covering
+  subnet or allowlist entry.
 - `block add` saves a ban even if an allowlist entry fully covers it, and warns
   that the ban has no effect. It takes effect once the allowlist entry is
   removed.

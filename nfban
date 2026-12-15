@@ -2,10 +2,8 @@
 
 set -euo pipefail
 shopt -s nullglob
-# Remember the user's locale before forcing C for predictable parsing.
 readonly user_locale=${LC_ALL:-${LC_CTYPE:-${LANG:-}}}
 export LC_ALL=C
-# Saved bans are world-readable so that list works without root.
 umask 022
 
 readonly config=/etc/nfban
@@ -28,7 +26,6 @@ temp=
 framed=
 cleanup() {
   if [[ -n $temp ]]; then rm -rf -- "$temp"; fi
-  # Close the blank-line frame around terminal output.
   if [[ -n $framed ]]; then printf '\n' >&"$framed"; fi
 }
 trap cleanup EXIT
@@ -44,7 +41,6 @@ if ((EUID != 0)) || [[ ${SUDO_UID:-0} != 0 ]]; then
 fi
 readonly sudo_prefix
 
-# Colors only on terminals, honoring NO_COLOR (https://no-color.org).
 colors_for() {
   [[ -t $1 && -z ${NO_COLOR-} && ${TERM-dumb} != dumb ]]
 }
@@ -109,19 +105,20 @@ batches.' \
   nfban block [add] --batch
   nfban block <remove|rm> <IPv4|CIDR>
   nfban block <remove|rm> --batch
-  nfban block <remove|rm> --dedupe
+  nfban block prune [--dry-run]
   nfban block list' \
         'add bans an address or subnet live and saves it; add may be omitted. A host
 inside a saved subnet is not saved again. add warns when the allowlist
 overrides the new ban. remove deletes only the exact ban, not any covering
-subnet. --dedupe removes saved hosts already covered by a saved subnet. With
---batch, reads one address or subnet per line from stdin; blank lines and #
-comments are skipped. Nothing changes if any line is invalid or a new subnet
-overlaps another one. list prints saved bans in numeric order and needs no
-root.' \
+subnet. With --batch, reads one address or subnet per line from stdin; blank
+lines and # comments are skipped. Nothing changes if any line is invalid or a
+new subnet overlaps another one. prune removes saved hosts covered by a saved
+subnet or an allowlist entry, and saved subnets fully covered by one allowlist
+entry; with --dry-run it only prints them and needs no root. list prints saved
+bans in numeric order and needs no root.' \
         'nfban block 192.0.2.10' 'nfban block add 198.51.100.0/24' \
         'nfban block add --batch < bans.txt' 'nfban block rm 192.0.2.10' \
-        'nfban block rm --dedupe' 'nfban block list | wc -l'
+        'nfban block prune --dry-run' 'nfban block prune' 'nfban block list | wc -l'
       ;;
     allow)
       command_help 'nfban allow [add] <IPv4|CIDR>
@@ -168,7 +165,7 @@ Prints key=value lines when stdout is not a terminal.' \
       command_row 'block add --batch' 'Ban addresses and subnets from stdin'
       command_row 'block rm <IPv4|CIDR>' 'Remove an exact ban'
       command_row 'block rm --batch' 'Remove exact bans from stdin'
-      command_row 'block rm --dedupe' 'Remove hosts covered by subnets'
+      command_row 'block prune' 'Remove bans covered by subnets or allowlist'
       command_row 'block list' 'Print saved bans in numeric order'
       command_row 'allow add <IPv4|CIDR>' 'Allowlist an address or subnet'
       command_row 'allow add --batch' 'Allowlist addresses and subnets from stdin'
@@ -187,7 +184,6 @@ Prints key=value lines when stdout is not a terminal.' \
   esac
 }
 
-# die MESSAGE [COMMAND]: report an error and optionally a command to run next.
 die() {
   if [[ -z $framed && -t 2 ]]; then
     printf '\n' >&2
@@ -208,7 +204,6 @@ require() {
   command -v "$1" >/dev/null || die "missing required command: $1"
 }
 
-# Installs the packages providing missing commands (Debian/Ubuntu only).
 install_packages() {
   local packages=()
   command -v nft >/dev/null || packages+=(nftables)
@@ -221,8 +216,6 @@ install_packages() {
   if ! apt-get -q update || ! apt-get -q install -y --no-install-recommends "${packages[@]}"; then
     die "could not install: ${packages[*]}"
   fi
-  # nftables.service loads /etc/nftables.conf, which usually starts with
-  # 'flush ruleset' and would wipe ufw, Docker and fail2ban rules.
   if [[ ${packages[0]} == nftables ]] && systemctl -q is-enabled nftables.service 2>/dev/null; then
     printf '%swarning:%s %s\n' "$err_bold" "$err_reset" \
       'nftables.service is enabled; at boot it may flush other firewall rules' >&2
@@ -230,8 +223,6 @@ install_packages() {
   fi
 }
 
-# lock [shared]: list takes a shared lock through a read-only descriptor,
-# so it works without root.
 lock() {
   if [[ ${1-} == shared ]]; then
     { exec 9<"$config/nfban.lock"; } 2>/dev/null \
@@ -258,9 +249,6 @@ parse_address() {
   fi
 }
 
-# Before=network-online.target: services waiting for the network (angie,
-# docker) start only after the bans are loaded, while the network itself
-# comes up in parallel.
 write_unit() {
   cat <<UNIT
 [Unit]
@@ -280,8 +268,6 @@ WantedBy=multi-user.target
 UNIT
 }
 
-# The unit runs the script as root at boot, so nobody else may be able to
-# replace it or any directory above it.
 check_script_owner() {
   local path=$1 owner mode
   while
@@ -308,7 +294,6 @@ init() {
     die "old storage found in $config; export the bans and set up a clean installation"
   fi
   if [[ -e $unit || -L $unit ]]; then
-    # Older versions of nfban wrote a unit for the same script; replace it.
     if ! [[ -f $unit && ! -L $unit ]] || ! grep -Fxq -- "ExecStart=$script reload" "$unit"; then
       die "unexpected contents in $unit; refusing to overwrite it"
     fi
@@ -319,7 +304,6 @@ init() {
     fi
   fi
   mkdir -p -- "$hosts"
-  # Older versions created the storage readable by root only.
   chmod -R u=rwX,go=rX -- "$config"
   local file
   for file in "$cidrs" "$allow"; do
@@ -342,14 +326,11 @@ init() {
 read_hosts() {
   local files=("$hosts"/[0-9][0-9][0-9].[0-9][0-9][0-9].txt)
   local i
-  # Zero-padded filenames give numeric order; chunking bounds argv size
-  # without xargs printing SIGPIPE errors when a consumer exits early.
   for ((i = 0; i < ${#files[@]}; i += 1000)); do
     cat -- "${files[@]:i:1000}" || return
   done
 }
 
-# Installs from older versions have no allowlist file until it is needed.
 read_allow() {
   if [[ -e $allow ]]; then cat -- "$allow"; fi
 }
@@ -377,7 +358,6 @@ list_bans() {
 
 active_suffix() {
   local chain rules
-  # Versions before the prerouting chain dropped bans in the input chain.
   for chain in prerouting input; do
     rules=$(nft -n list chain inet nfban "$chain" 2>/dev/null) || continue
     case $rules in
@@ -463,9 +443,6 @@ NFT
     discard_sets "$next" || :
     die 'batch load failed; previous rules were left in place'
   fi
-  # Rules and set references change in the same kernel transaction. Priority
-  # raw drops banned packets before conntrack, so they create no state. The
-  # allowlist accept ends only this chain; other tables still see the packet.
   if ! nft -f - <<NFT
 add chain $nft_table prerouting { type filter hook prerouting priority raw; policy accept; }
 flush chain $nft_table prerouting
@@ -488,8 +465,6 @@ update_element() {
   if [[ $action == add ]]; then
     nft add element inet nfban "$set_name" "{ $value }"
   elif ! error=$(nft destroy element inet nfban "$set_name" "{ $value }" 2>&1); then
-    # nft may reject a missing exact element of an interval set before its
-    # idempotent destroy reaches the kernel.
     if [[ ! ($set_name == blocked_cidrs* || $set_name == allowed*)
       || $error != 'Error: element does not exist'$'\n'* ]]; then
       printf '%s\n' "$error" >&2
@@ -518,8 +493,6 @@ insert_ban() {
   ' "$1"
 }
 
-# covering_entry FILE: prints the saved host or subnet in FILE containing the
-# address or subnet, if any.
 covering_entry() {
   awk -v target="$network" -v prefix="$prefix" "$ip_key"'
     BEGIN { target_end = target + 2^(32 - prefix) }
@@ -529,25 +502,21 @@ covering_entry() {
   ' "$1"
 }
 
-# Prints the allowlist entry containing the address or subnet, if any.
 allowed_by() {
   if [[ -e $allow ]]; then covering_entry "$allow"; fi
 }
 
-# warn_allowed ENTRY: warns that an allowlist entry overrides the new ban.
 warn_allowed() {
   if [[ -n $1 ]]; then
     warn "$address is allowlisted by $1; the ban has no effect"
   fi
 }
 
-# Live rules loaded by versions without the allowlist lack its set until reload.
 require_allowed_set() {
   nft -t list set inet nfban "allowed$1" >/dev/null 2>&1 \
     || die 'live rules have no allowlist' "${sudo_prefix}nfban reload"
 }
 
-# Counts entries on stdin, in numeric order, fully covered by an allowlist entry.
 count_allowed() {
   awk -v allow="$allow" -v error="$awk_error" "$ip_key"'
     function range(entry,  fields) {
@@ -573,7 +542,6 @@ count_allowed() {
   '
 }
 
-# change_entry block|allow add|remove: changes one live element and its file.
 change_entry() {
   local scope=$1 action=$2 file source active set_name saved covering allowed='' fixed=1
   active=$(active_suffix) || die 'no active ban rules' "${sudo_prefix}nfban reload"
@@ -588,7 +556,6 @@ change_entry() {
     if [[ $action == add ]] && ((prefix == 32)); then
       covering=$(covering_entry "$cidrs")
       if [[ -n $covering ]]; then
-        # Like any repeated add, this restores a missing live element.
         update_element add "blocked_cidrs$active" "$covering" \
           || die 'nftables update failed'
         success "Already banned by subnet $bold$covering$reset"
@@ -599,7 +566,6 @@ change_entry() {
     if ((prefix == 32)); then
       printf -v file '%s/%03d.%03d.txt' "$hosts" "$((network >> 24))" "$((network >> 16 & 255))"
       set_name=blocked$active
-      # Emptied /16 files are deleted; the other files always exist.
       fixed=
     else
       file=$cidrs
@@ -632,7 +598,6 @@ change_entry() {
     fi
   fi
 
-  # Even a no-op on disk repairs a missing or extra live element.
   update_element "$action" "$set_name" "$address" \
     || die "nftables update failed; saved entries were not changed"
   if [[ -n $temp ]]; then
@@ -687,9 +652,6 @@ sync_files() {
   fi
 }
 
-# Parses stdin into normalized hosts and CIDRs in one awk pass. With line
-# numbers, every entry is followed by its input line. Both outputs may be the
-# same file.
 parse_batch_input() {
   local hosts_out=$1 cidrs_out=$2 with_lines=${3:-1}
   : >"$hosts_out"
@@ -761,9 +723,6 @@ destroy_cidrs_live() {
   done <"$file"
 }
 
-# merge_entries SAVED INPUT MERGED LIVE: merges "entry line" input with the
-# saved entries (line 0) in numeric order. Every entry goes to MERGED, listed
-# ones to LIVE. Fails if two entries overlap; prints "added already".
 merge_entries() {
   { awk '{ print $0, 0 }' "$1" && cat -- "$2"; } | sort_ips \
     | awk -v error="$awk_error" -v merged="$3" -v live="$4" "$ip_key"'
@@ -796,8 +755,6 @@ merge_entries() {
     '
 }
 
-# drop_exact SAVED REMOVE OUT: copies SAVED to OUT without the lines listed in
-# REMOVE and prints how many were dropped. OUT is written only if any were.
 drop_exact() {
   awk -v remove_file="$2" -v out="$3" '
     BEGIN {
@@ -813,8 +770,6 @@ drop_exact() {
   ' "$1"
 }
 
-# add --batch: checks every input line first, then applies the whole list with
-# batched nft loads and one rewrite per touched file.
 batch_add() {
   local active invalid stats subnets_added subnets_saved allowlisted=0
   local covered hosts_added hosts_live files to_sync=()
@@ -822,7 +777,6 @@ batch_add() {
   if [[ -t 0 ]]; then
     printf '%s\n' 'Paste addresses or subnets, one per line, then press Ctrl-D.' >&2
   fi
-  # Inside $config so that saving is an atomic rename.
   temp=$(mktemp -d -- "$config/batch.XXXXXX")
   mkdir -- "$temp/hosts"
   : >"$temp/hosts.live"
@@ -831,16 +785,12 @@ batch_add() {
   ((invalid == 0)) || die "$invalid invalid line(s); nothing was added"
   [[ -s $temp/hosts.in || -s $temp/cidrs.in ]] || die 'no addresses in input'
 
-  # Saved subnets carry line 0. In numeric order, every subnet must end before
-  # the next one starts.
   stats=$(merge_entries "$cidrs" "$temp/cidrs.in" "$temp/cidrs.txt" "$temp/cidrs.live") \
     || die 'overlapping subnets; nothing was added'
   read -r subnets_added subnets_saved <<<"$stats"
 
   list_host_files "$temp/existing"
 
-  # Hosts inside a saved or new subnet are skipped. The rest are merged with
-  # their /16 files in one pass; only files that gain hosts are rewritten.
   stats=$(
     sort_ips -u -- "$temp/hosts.in" \
       | awk -v cidrs="$temp/cidrs.txt" -v saved="$hosts" -v existing="$temp/existing" \
@@ -935,8 +885,6 @@ batch_add() {
   fi
 }
 
-# remove --batch: checks every input line first, then removes exact matches
-# from live sets and updates or deletes only the touched files.
 batch_remove() {
   local active invalid stats subnets_removed hosts_removed
   local hosts_live cidrs_live files to_sync=() delete_list=() name
@@ -1050,24 +998,39 @@ batch_remove() {
     'Not saved' "$((hosts_live - hosts_removed + cidrs_live - subnets_removed))"
 }
 
-# remove --dedupe: removes saved hosts covered by a saved subnet from the live
-# set and rewrites or deletes only the touched /16 files. The covering subnets
-# are restored in the live set first, so the hosts never become unbanned.
-dedupe_hosts() {
-  local active removed files delete_list=() name
-  active=$(active_suffix) || die 'no active ban rules' "${sudo_prefix}nfban reload"
-  temp=$(mktemp -d -- "$config/batch.XXXXXX")
+print_prune_summary() {
+  success "$1 $bold$(($2 + $3 + $4))$reset ban(s)"
+  printf '  %-20s %s\n' 'Hosts in subnets' "$2" 'Allowlisted hosts' "$3" \
+    'Allowlisted subnets' "$4"
+}
+
+prune_bans() {
+  local dry_run=${1-} active stats by_subnet by_allow subnets_removed files
+  local delete_list=() name allow_source=$allow entry reason covering
+  [[ -e $allow_source ]] || allow_source=/dev/null
+  if [[ -n $dry_run ]]; then
+    temp=$(mktemp -d)
+  else
+    active=$(active_suffix) || die 'no active ban rules' "${sudo_prefix}nfban reload"
+    temp=$(mktemp -d -- "$config/batch.XXXXXX")
+  fi
   mkdir -- "$temp/hosts"
   : >"$temp/hosts.live"
   : >"$temp/cidrs.live"
+  : >"$temp/cidrs.txt"
+  : >"$temp/cidrs.remove"
+  : >"$temp/allow.live"
+  : >"$temp/allow_cidrs.live"
   : >"$temp/hosts.delete"
+  : >"$temp/report"
   list_host_files "$temp/existing"
 
-  # Host files and subnets are both in numeric order, so one merge pass finds
-  # every covered host; it stops once the subnets run out.
-  removed=$(
-    awk -v cidrs="$cidrs" -v saved="$hosts" -v existing="$temp/existing" \
-      -v dir="$temp/hosts" -v live="$temp/hosts.live" -v cidrs_live="$temp/cidrs.live" \
+  stats=$(
+    awk -v cidrs="$cidrs" -v allow="$allow_source" -v saved="$hosts" \
+      -v existing="$temp/existing" -v dir="$temp/hosts" -v live="$temp/hosts.live" \
+      -v cidrs_live="$temp/cidrs.live" -v allow_live="$temp/allow.live" \
+      -v cidrs_kept="$temp/cidrs.txt" -v cidrs_gone="$temp/cidrs.remove" \
+      -v allow_cidrs_live="$temp/allow_cidrs.live" -v report="$temp/report" \
       -v del="$temp/hosts.delete" -v error="$awk_error" "$ip_key"'
       function fail(path) {
         print error "cannot read " path > "/dev/stderr"
@@ -1084,17 +1047,63 @@ dedupe_hosts() {
           start = end = 2^33
         }
       }
+      function advance_allow(  entry, fields, r) {
+        if ((r = (getline entry < allow)) < 0) fail(allow)
+        if (r) {
+          allow_current = entry
+          allow_start = key(entry)
+          allow_end = allow_start + ((split(entry, fields, "/") == 2) ? 2^(32 - fields[2]) : 1)
+        } else {
+          allow_start = allow_end = 2^33
+        }
+      }
       BEGIN {
+        advance_allow()
+        while ((r = (getline subnet < cidrs)) > 0) {
+          split(subnet, fields, "/")
+          start = key(subnet)
+          end = start + 2^(32 - fields[2])
+          while (allow_end <= start) advance_allow()
+          if (allow_start <= start && end <= allow_end) {
+            print subnet > cidrs_gone
+            print subnet, "allowlist", allow_current > report
+            subnets_removed++
+            if (allow_current != allow_covering) {
+              print allow_current > allow_cidrs_live
+              allow_covering = allow_current
+            }
+          } else print subnet > cidrs_kept
+        }
+        if (r < 0) fail(cidrs)
+        close(cidrs)
+        close(allow)
+        allow_covering = ""
+
+        # The allowlist is checked first: a host inside a removed subnet is
+        # always covered by the allowlist entry that covers the subnet.
         advance()
-        while (start < 2^33 && (getline group < existing) > 0) {
+        advance_allow()
+        while ((start < 2^33 || allow_start < 2^33) && (getline group < existing) > 0) {
           target = saved "/" group
           count = j = 0
           while ((r = (getline line < target)) > 0) {
             value = key(line)
             while (value >= end) advance()
-            if (value >= start) {
+            while (value >= allow_end) advance_allow()
+            if (value >= allow_start) {
               print line > live
+              print line, "allowlist", allow_current > report
               count++
+              by_allow++
+              if (allow_current != allow_covering) {
+                print allow_current > allow_live
+                allow_covering = allow_current
+              }
+            } else if (value >= start) {
+              print line > live
+              print line, "subnet", current > report
+              count++
+              by_subnet++
               if (current != covering) { print current > cidrs_live; covering = current }
             } else kept[++j] = line
           }
@@ -1107,23 +1116,41 @@ dedupe_hosts() {
           } else {
             print group > del
           }
-          removed += count
         }
-        print removed + 0
+        print by_subnet + 0, by_allow + 0, subnets_removed + 0
       }
     '
   ) || die 'failed to read saved bans; nothing was removed'
-  if ((removed == 0)); then
-    success 'No hosts covered by subnets'
+  read -r by_subnet by_allow subnets_removed <<<"$stats"
+  if ((by_subnet + by_allow + subnets_removed == 0)); then
+    success 'No bans covered by subnets or the allowlist'
     return
+  fi
+  if [[ -n $dry_run ]]; then
+    print_prune_summary 'Would remove' "$by_subnet" "$by_allow" "$subnets_removed"
+    printf '\n'
+    sort_ips -- "$temp/report" | while read -r entry reason covering; do
+      printf '  %-20s %s %s\n' "$entry" "$reason" "$covering"
+    done
+    return
+  fi
+  if ((by_allow + subnets_removed)); then
+    require_allowed_set "$active"
   fi
 
   if ! load_batches "blocked_cidrs$active" <"$temp/cidrs.live" \
-    || ! load_batches "blocked$active" destroy <"$temp/hosts.live"; then
+    || ! load_batches "allowed$active" <"$temp/allow.live" \
+    || ! load_batches "allowed$active" <"$temp/allow_cidrs.live" \
+    || ! load_batches "blocked$active" destroy <"$temp/hosts.live" \
+    || ! destroy_cidrs_live "blocked_cidrs$active" "$temp/cidrs.remove"; then
     die 'nftables update failed; saved bans were not changed' "${sudo_prefix}nfban reload"
   fi
   files=("$temp"/hosts/*.txt)
-  sync_files "$temp" "${files[@]}"
+  if ((subnets_removed)); then
+    sync_files "$temp" "${files[@]}" "$temp/cidrs.txt"
+  else
+    sync_files "$temp" "${files[@]}"
+  fi
   if ((${#files[@]})); then
     printf '%s\0' "${files[@]}" | xargs -0 mv -f -t "$hosts" -- \
       || die 'live bans changed but saving failed; retry the command'
@@ -1135,12 +1162,14 @@ dedupe_hosts() {
     printf '%s\0' "${delete_list[@]}" | xargs -0 rm -f -- \
       || die 'live bans changed but saving failed; retry the command'
   fi
-  sync -- "$hosts"
-  success "Removed $bold$removed$reset host(s) covered by subnets"
+  if ((subnets_removed)); then
+    mv -fT -- "$temp/cidrs.txt" "$cidrs" \
+      || die 'live bans changed but saving failed; retry the command'
+  fi
+  sync -- "$hosts" "$config"
+  print_prune_summary Removed "$by_subnet" "$by_allow" "$subnets_removed"
 }
 
-# allow add --batch: checks every input line first, then loads the entries live
-# and rewrites the allowlist once.
 batch_allow_add() {
   local active invalid stats added already source=$allow
   active=$(active_suffix) || die 'no active ban rules' "${sudo_prefix}nfban reload"
@@ -1170,7 +1199,6 @@ batch_allow_add() {
   printf '  %-20s %s\n' 'New entries' "$added" 'Already allowlisted' "$already"
 }
 
-# allow remove --batch: removes exact entries live, then rewrites the allowlist.
 batch_allow_remove() {
   local active invalid listed removed=0
   active=$(active_suffix) || die 'no active ban rules' "${sudo_prefix}nfban reload"
@@ -1182,8 +1210,6 @@ batch_allow_remove() {
   invalid=$(parse_batch_input "$temp/in" "$temp/in" 0)
   ((invalid == 0)) || die "$invalid invalid line(s); nothing was removed"
   [[ -s $temp/in ]] || die 'no addresses in input'
-  # A host and a subnet starting at the same address have equal sort keys and
-  # fall back to whole-line order, so uniq still sees every duplicate.
   sort_ips -- "$temp/in" | uniq >"$temp/allow.live"
   listed=$(wc -l <"$temp/allow.live")
   if [[ -e $allow ]]; then
@@ -1322,8 +1348,7 @@ self_update() {
 }
 
 main() {
-  local command=${1-} action='' address prefix network run batch='' dedupe='' read_only=''
-  # Frame terminal output with blank lines; cleanup closes the frame.
+  local command=${1-} action='' address prefix network run batch='' dry_run='' read_only=''
   if [[ -t 1 ]]; then
     printf '\n'
     framed=1
@@ -1348,12 +1373,15 @@ main() {
     case $action in
       rm) action=remove ;;
       add | remove | list) ;;
-      # Bare address or --batch: shorthand for add.
+      prune)
+        [[ $command == block ]] \
+          || die "unknown subcommand: $command $action" "nfban $command --help"
+        ;;
       [0-9]* | --batch)
         action=add
         set -- add "$@"
         ;;
-      '') die "nfban $command needs add, remove or list" "nfban $command --help" ;;
+      '') die "nfban $command needs a subcommand" "nfban $command --help" ;;
       *) die "unknown subcommand: $command $action" "nfban $command --help" ;;
     esac
     shift
@@ -1368,13 +1396,18 @@ main() {
     block/add | block/remove | allow/add | allow/remove)
       if (($# == 1)) && [[ $1 == --batch ]]; then
         batch=1
-      elif (($# == 1)) && [[ $command/$action == block/remove && $1 == --dedupe ]]; then
-        dedupe=1
       else
         (($# == 1)) \
           || die 'expected one IPv4 address or CIDR' "${sudo_prefix}nfban $command $action 192.0.2.10"
         parse_address "$1" \
           || die "invalid IPv4 address or CIDR: $1" "${sudo_prefix}nfban $command $action 192.0.2.10"
+      fi
+      ;;
+    block/prune)
+      if (($# == 1)) && [[ $1 == --dry-run ]]; then
+        dry_run=1
+      else
+        (($# == 0)) || die 'nfban block prune takes only --dry-run' 'nfban block prune --dry-run'
       fi
       ;;
     check/)
@@ -1388,7 +1421,7 @@ main() {
         "${sudo_prefix}nfban $command${action:+ $action}"
       ;;
   esac
-  if [[ $command == check || $action == list ]]; then read_only=1; fi
+  if [[ $command == check || $action == list || -n $dry_run ]]; then read_only=1; fi
 
   if ((EUID != 0)) && [[ -z $read_only ]]; then
     if [[ -n $sudo_prefix ]]; then
@@ -1423,14 +1456,9 @@ main() {
       if [[ -n $batch ]]; then batch_add; else change_entry block add; fi
       ;;
     block/remove)
-      if [[ -n $batch ]]; then
-        batch_remove
-      elif [[ -n $dedupe ]]; then
-        dedupe_hosts
-      else
-        change_entry block remove
-      fi
+      if [[ -n $batch ]]; then batch_remove; else change_entry block remove; fi
       ;;
+    block/prune) prune_bans "$dry_run" ;;
     block/list) list_bans ;;
     allow/add)
       if [[ -n $batch ]]; then batch_allow_add; else change_entry allow add; fi
