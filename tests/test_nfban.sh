@@ -416,8 +416,8 @@ assert_ok 'allow --batch without add saves entry' grep -Fxq 203.0.113.7 "$config
 err=$(printf '203.0.113.1\n10.9.8.0/24\n' | "$test_nfban" allow add --batch 2>&1 >/dev/null || :)
 assert_ok 'allow batch reports overlap with line' grep -Fq '10.9.8.0/24 (line 2) overlaps 10.9.0.0/16 (saved)' <<<"$err"
 assert_fail 'allow batch is atomic on overlap' grep -Fxq 203.0.113.1 "$config_dir/allow.txt"
-err=$(printf '10.9.1.1\n10.8.1.1\n' | "$test_nfban" block add --batch 2>&1 >/dev/null)
-assert_ok 'block batch warns about allowlisted bans' grep -Fq '1 listed ban(s) are allowlisted' <<<"$err"
+err=$(printf '10.9.1.1\n10.8.1.1\n198.51.100.8\n' | "$test_nfban" block add --batch 2>&1 >/dev/null)
+assert_ok 'block batch counts only allowlisted bans' grep -Eq '(^|[^0-9])1 listed ban\(s\) are allowlisted' <<<"$err"
 
 assert_ok 'reload with allowlist' "$test_nfban" reload >/dev/null
 assert_eq $'10.9.0.0/16\n192.0.2.5\n198.51.100.7' "$(cat "$nft_state"/sets/allowed*)" 'reload loads allowlist'
@@ -433,7 +433,7 @@ assert_eq '+ Removed exact allowlist entry 198.51.100.7' "$out" 'allow rm exact'
 "$test_nfban" allow rm 192.0.2.5 >/dev/null
 assert_eq '' "$(cat "$config_dir/allow.txt")" 'allowlist file kept empty'
 assert_ok 'unallowed host is blocked again' "$test_nfban" check 192.0.2.5 >/dev/null
-printf '192.0.2.0/24\n10.9.9.9\n10.9.1.1\n10.8.1.1\n' | "$test_nfban" block rm --batch >/dev/null
+printf '192.0.2.0/24\n10.9.9.9\n10.9.1.1\n10.8.1.1\n198.51.100.8\n' | "$test_nfban" block rm --batch >/dev/null
 
 # 12b. allow commands require live rules with the allowlist set.
 rm -f -- "$nft_state"/sets/allowed*

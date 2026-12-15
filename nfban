@@ -517,9 +517,8 @@ require_allowed_set() {
 
 count_allowed() {
   awk -v allow="$allow" -v error="$awk_error" "$ip_key"'
-    function range(entry,  fields) {
-      first = key(entry)
-      last = first + ((split(entry, fields, "/") == 2) ? 2^(32 - fields[2]) : 1)
+    function width(entry,  fields) {
+      return (split(entry, fields, "/") == 2) ? 2^(32 - fields[2]) : 1
     }
     function advance(  entry, r) {
       if ((r = (getline entry < allow)) < 0) {
@@ -527,12 +526,13 @@ count_allowed() {
         failed = 1
         exit 1
       }
-      if (r) { range(entry); start = first; end = last }
+      if (r) { start = key(entry); end = start + width(entry) }
       else start = end = 2^33
     }
     BEGIN { advance() }
     {
-      range($0)
+      first = key($0)
+      last = first + width($0)
       while (end <= first) advance()
       if (start <= first && last <= end) covered++
     }
