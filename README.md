@@ -45,7 +45,7 @@ packages with `apt-get`. On other systems install them manually.
 
 ## Installation
 
-Quick install (downloads `nfban` to `/usr/local/sbin/nfban`, runs `nfban init`,
+Quick install (downloads `nfban` to `/usr/local/bin/nfban`, runs `nfban init`,
 and starts `nfban.service`):
 
 ```sh
@@ -59,7 +59,7 @@ script and every directory above it must be owned by root and writable only by
 root.
 
 ```sh
-sudo install -m 755 nfban /usr/local/sbin/nfban
+sudo install -m 755 nfban /usr/local/bin/nfban
 sudo nfban init
 sudo systemctl start nfban
 ```
@@ -337,5 +337,5 @@ sudo nft delete table inet nfban
 sudo rm /etc/systemd/system/nfban.service
 sudo systemctl daemon-reload
 sudo rm -r /etc/nfban            # deletes all saved bans
-sudo rm /usr/local/sbin/nfban
+sudo rm /usr/local/bin/nfban
 ```

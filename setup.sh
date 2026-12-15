@@ -3,7 +3,7 @@
 set -eu
 
 url=${NFBAN_URL:-https://raw.githubusercontent.com/dgavrilov/nfban/master/nfban}
-dest=${NFBAN_PATH:-/usr/local/sbin/nfban}
+dest=${NFBAN_PATH:-/usr/local/bin/nfban}
 
 tmp=
 cleanup() {
