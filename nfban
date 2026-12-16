@@ -90,14 +90,12 @@ usage() {
   case ${1-} in
     init)
       command_help 'nfban init' \
-        'Installs missing packages via apt-get, creates storage and enables
-nfban.service without starting it.' \
+        'Installs missing packages, creates storage, enables nfban.service.' \
         'nfban init'
       ;;
     reload)
       command_help 'nfban reload' \
-        'Atomically switches to a new copy of the bans and the allowlist loaded in
-batches.' \
+        'Reloads saved bans and the allowlist in one atomic switch.' \
         'nfban reload'
       ;;
     block)
@@ -107,15 +105,10 @@ batches.' \
   nfban block <remove|rm> --batch
   nfban block prune [--dry-run]
   nfban block list' \
-        'add bans an address or subnet live and saves it; add may be omitted. A host
-inside a saved subnet is not saved again. add warns when the allowlist
-overrides the new ban. remove deletes only the exact ban, not any covering
-subnet. With --batch, reads one address or subnet per line from stdin; blank
-lines and # comments are skipped. Nothing changes if any line is invalid or a
-new subnet overlaps another one. prune removes saved hosts covered by a saved
-subnet or an allowlist entry, and saved subnets fully covered by one allowlist
-entry; with --dry-run it only prints them and needs no root. list prints saved
-bans in numeric order and needs no root.' \
+        'add bans an address or subnet; add may be omitted. Addresses of this host
+are refused. rm removes an exact ban. prune removes bans covered by a subnet
+or the allowlist. --batch reads one entry per line from stdin. list and
+--dry-run need no root.' \
         'nfban block 192.0.2.10' 'nfban block add 198.51.100.0/24' \
         'nfban block add --batch < bans.txt' 'nfban block rm 192.0.2.10' \
         'nfban block prune --dry-run' 'nfban block prune' 'nfban block list | wc -l'
@@ -126,32 +119,28 @@ bans in numeric order and needs no root.' \
   nfban allow <remove|rm> <IPv4|CIDR>
   nfban allow <remove|rm> --batch
   nfban allow list' \
-        'Allowlisted addresses and subnets are accepted before bans are checked, so
-they override bans without changing them. Entries must not overlap each other.
-add may be omitted. remove deletes only the exact entry. With --batch, reads one
-address or subnet per line from stdin; blank lines and # comments are skipped.
-Nothing changes if any line is invalid or overlaps another entry. list prints
-the allowlist in numeric order and needs no root.' \
+        'Allowlisted entries override bans and must not overlap. add may be omitted;
+rm removes an exact entry. --batch reads one entry per line from stdin. list
+needs no root.' \
         'nfban allow 192.0.2.10' 'nfban allow add 198.51.100.0/24' \
         'nfban allow add --batch < allow.txt' 'nfban allow rm 192.0.2.10' \
         'nfban allow list'
       ;;
     check)
       command_help 'nfban check <IPv4|CIDR>' \
-        'Checks whether an address or subnet is banned by a saved entry and whether
-an allowlist entry fully covers it. Exits 0 only if it is blocked: banned and
-not allowlisted. Prints key=value lines when stdout is not a terminal.' \
+        'Exits 0 if the address or subnet is banned and not allowlisted.
+Prints key=value lines when stdout is not a terminal.' \
         'nfban check 192.0.2.10' 'nfban check 198.51.100.0/24'
       ;;
     status)
       command_help 'nfban status' \
-        'Shows ban and allowlist counts and live availability.
+        'Shows counts and whether live rules are loaded.
 Prints key=value lines when stdout is not a terminal.' \
         'nfban status'
       ;;
     self-update)
       command_help 'nfban self-update' \
-        'Downloads the latest version of nfban and replaces the installed script.' \
+        'Replaces the installed script with the latest version.' \
         'nfban self-update'
       ;;
     *)
@@ -444,6 +433,7 @@ NFT
   if ! nft -f - <<NFT
 add chain $nft_table prerouting { type filter hook prerouting priority raw; policy accept; }
 flush chain $nft_table prerouting
+add rule $nft_table prerouting iifname "lo" accept
 add rule $nft_table prerouting ip saddr @allowed$next accept
 add rule $nft_table prerouting ip saddr @blocked$next drop
 add rule $nft_table prerouting ip saddr @blocked_cidrs$next drop
@@ -504,6 +494,30 @@ allowed_by() {
   if [[ -e $allow ]]; then covering_entry "$allow"; fi
 }
 
+own_addresses() {
+  printf '127.0.0.0/8\n'
+  ip -4 -o addr show | awk '{ sub(/\/.*/, "", $4); print $4 }'
+}
+
+own_overlaps() {
+  awk -v own="$1" -v kept="${2-}" "$ip_key"'
+    function width(entry,  fields) {
+      return (split(entry, fields, "/") == 2) ? 2^(32 - fields[2]) : 1
+    }
+    BEGIN {
+      n = split(own, names, "\n")
+      for (i = 1; i <= n; i++) { start[i] = key(names[i]); end[i] = start[i] + width(names[i]) }
+    }
+    {
+      first = key($1)
+      last = first + width($1)
+      for (i = 1; i <= n; i++)
+        if (first < end[i] && start[i] < last) { print $1, $2, names[i]; next }
+      if (kept != "") print > kept
+    }
+  '
+}
+
 warn_allowed() {
   if [[ -n $1 ]]; then
     warn "$address is allowlisted by $1; the ban has no effect"
@@ -542,6 +556,7 @@ count_allowed() {
 
 change_entry() {
   local scope=$1 action=$2 file source active set_name saved covering allowed='' fixed=1
+  local own overlap
   active=$(active_suffix) || die 'no active ban rules' "${sudo_prefix}nfban reload"
   if [[ $scope == allow ]]; then
     require_allowed_set "$active"
@@ -549,6 +564,11 @@ change_entry() {
     set_name=allowed$active
   else
     if [[ $action == add ]]; then
+      own=$(own_addresses) || die 'cannot list addresses of this host'
+      overlap=$(printf '%s 0\n' "$address" | own_overlaps "$own")
+      if [[ -n $overlap ]]; then
+        die "$address overlaps this host's address ${overlap##* }; refusing to ban it"
+      fi
       allowed=$(allowed_by)
     fi
     if [[ $action == add ]] && ((prefix == 32)); then
@@ -770,7 +790,7 @@ drop_exact() {
 
 batch_add() {
   local active invalid stats subnets_added subnets_saved allowlisted=0
-  local covered hosts_added hosts_live files to_sync=()
+  local covered hosts_added hosts_live files to_sync=() own skipped entry line own_entry
   active=$(active_suffix) || die 'no active ban rules' "${sudo_prefix}nfban reload"
   if [[ -t 0 ]]; then
     printf '%s\n' 'Paste addresses or subnets, one per line, then press Ctrl-D.' >&2
@@ -782,6 +802,25 @@ batch_add() {
   invalid=$(parse_batch_input "$temp/hosts.in" "$temp/cidrs.in" 1)
   ((invalid == 0)) || die "$invalid invalid line(s); nothing was added"
   [[ -s $temp/hosts.in || -s $temp/cidrs.in ]] || die 'no addresses in input'
+
+  own=$(own_addresses) || die 'cannot list addresses of this host; nothing was added'
+  : >"$temp/hosts.kept"
+  : >"$temp/cidrs.kept"
+  skipped=$(
+    {
+      own_overlaps "$own" "$temp/hosts.kept" <"$temp/hosts.in"
+      own_overlaps "$own" "$temp/cidrs.kept" <"$temp/cidrs.in"
+    } | sort -n -k2,2
+  ) || die 'failed to check addresses of this host; nothing was added'
+  if [[ -n $skipped ]]; then
+    while read -r entry line own_entry; do
+      warn "line $line: $entry overlaps this host's address $own_entry; skipped"
+    done <<<"$skipped"
+    mv -f -- "$temp/hosts.kept" "$temp/hosts.in"
+    mv -f -- "$temp/cidrs.kept" "$temp/cidrs.in"
+    [[ -s $temp/hosts.in || -s $temp/cidrs.in ]] \
+      || die 'every listed address overlaps this host; nothing was added'
+  fi
 
   stats=$(merge_entries "$cidrs" "$temp/cidrs.in" "$temp/cidrs.txt" "$temp/cidrs.live") \
     || die 'overlapping subnets; nothing was added'

@@ -14,6 +14,9 @@ updated live by `nfban block` and `nfban allow` without reloading the whole set.
   connection tracking, so banned traffic creates no conntrack entries and never
   reaches local services or containers.
 - Uses its own `inet nfban` table and leaves the rest of the ruleset alone.
+- Never blocks the host itself: traffic that arrives on `lo` is accepted before
+  any ban is checked, and `block add` refuses addresses and subnets that
+  overlap `127.0.0.0/8` or an address of this host.
 - Allowlisted addresses and subnets are accepted before bans are checked, so
   they override bans without changing them: a host can be allowed inside a
   banned subnet, and removing it from the allowlist makes the ban effective
@@ -184,6 +187,8 @@ sudo nfban self-update
 - `nfban block prune --dry-run` changes nothing and needs no root. It prints
   how many bans `prune` would remove and lists each one with its covering
   subnet or allowlist entry.
+- `block add` refuses an address or subnet that overlaps `127.0.0.0/8` or an
+  IPv4 address of this host, as listed by `ip -4 addr`.
 - `block add` saves a ban even if an allowlist entry fully covers it, and warns
   that the ban has no effect. It takes effect once the allowlist entry is
   removed.
@@ -220,6 +225,8 @@ sudo nfban allow add --batch < allow.txt
 - `block add --batch` skips duplicates, already saved bans and hosts inside a
   saved or listed subnet, the same way as a single `block add`. It warns how
   many listed bans the allowlist overrides.
+- `block add --batch` skips lines that overlap `127.0.0.0/8` or an address of
+  this host, warns about each with its line number, and adds the rest.
 - `rm --batch` removes only exact matches; `block rm --batch` also deletes
   `/16` files that become empty.
 - The live sets are updated in batches of 16384 elements, then every touched

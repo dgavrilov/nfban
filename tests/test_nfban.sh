@@ -171,6 +171,14 @@ esac
 MOCK_NFT
 chmod +x -- "$mock_bin/nft"
 
+cat >"$mock_bin/ip" <<'MOCK_IP'
+#!/usr/bin/env bash
+printf '%s\n' \
+  '1: lo    inet 127.0.0.1/8 scope host lo\       valid_lft forever preferred_lft forever' \
+  '2: ens3    inet 100.64.0.10/24 brd 100.64.0.255 scope global ens3\       valid_lft forever preferred_lft forever'
+MOCK_IP
+chmod +x -- "$mock_bin/ip"
+
 export PATH="$mock_bin:$PATH"
 export MOCK_NFT_STATE=$nft_state
 export MOCK_NFT_LOG=$nft_log
@@ -259,6 +267,17 @@ assert_eq $'blocked=no\nbanned=no\nallowed=no' "$out" 'check unbanned output'
 assert_ok 'remove last host in /16' "$test_nfban" block rm 10.0.0.5 >/dev/null
 assert_fail 'empty /16 file removed' test -e "$config_dir/hosts/010.000.txt"
 
+# 4a. block add refuses addresses of this host
+err=$("$test_nfban" block add 127.0.0.1 2>&1 >/dev/null || :)
+assert_ok 'refuse loopback host' grep -Fq "127.0.0.1 overlaps this host's address 127.0.0.0/8" <<<"$err"
+assert_fail 'refuse own address' "$test_nfban" block add 100.64.0.10 2>/dev/null
+assert_fail 'refuse subnet covering own address' "$test_nfban" block add 100.64.0.0/16 2>/dev/null
+assert_fail 'refuse subnet covering loopback' "$test_nfban" block add 64.0.0.0/2 2>/dev/null
+assert_ok 'neighbour of own address is allowed' "$test_nfban" block add 100.64.0.11 >/dev/null
+assert_eq $'100.64.0.11\n192.0.2.0/24' "$("$test_nfban" block list)" 'only the neighbour is saved'
+assert_fail 'refused address is not live' grep -rFxq 127.0.0.1 "$nft_state/sets"
+"$test_nfban" block rm 100.64.0.11 >/dev/null
+
 # 5. add --batch: comments, CRLF, duplicates, covered hosts, normalization
 printf '# comment\r\n\n  198.51.100.10  # inline\r\n198.51.100.10\n198.51.100.2/32\n203.0.113.55/24\n203.0.113.99\n192.0.2.5\n' \
   | "$test_nfban" block add --batch >/dev/null
@@ -267,6 +286,17 @@ out=$(printf '198.51.100.30\n' | "$test_nfban" block --batch)
 assert_ok 'block --batch without add is add --batch' grep -q 'New hosts[[:space:]]*1' <<<"$out"
 assert_ok 'block --batch without add saves host' grep -Fxq 198.51.100.30 <<<"$("$test_nfban" block list)"
 "$test_nfban" block rm 198.51.100.30 >/dev/null
+
+# 5a. add --batch skips lines that overlap this host and applies the rest
+err=$(printf '198.51.100.40\n127.0.0.1\n100.64.0.0/16\n198.51.100.41\n' \
+  | "$test_nfban" block add --batch 2>&1 >/dev/null)
+assert_ok 'batch warns about loopback line' grep -Fq "line 2: 127.0.0.1 overlaps this host's address 127.0.0.0/8; skipped" <<<"$err"
+assert_ok 'batch warns about subnet line' grep -Fq "line 3: 100.64.0.0/16 overlaps this host's address 100.64.0.10; skipped" <<<"$err"
+assert_eq $'192.0.2.0/24\n198.51.100.2\n198.51.100.10\n198.51.100.40\n198.51.100.41\n203.0.113.0/24' \
+  "$("$test_nfban" block list)" 'batch saves only foreign addresses'
+assert_fail 'batch keeps loopback out of live sets' grep -rFxq 127.0.0.1 "$nft_state/sets"
+assert_fail 'batch of only own addresses fails' "$test_nfban" block add --batch <<<'127.0.0.1' 2>/dev/null
+printf '198.51.100.40\n198.51.100.41\n' | "$test_nfban" block rm --batch >/dev/null
 
 # 6. add --batch: rejects invalid line and /0 atomically
 err=$(printf '198.51.100.20\n0.0.0.0/0\nnot-an-ip\n' | "$test_nfban" block add --batch 2>&1 >/dev/null || :)
@@ -386,7 +416,8 @@ rm -f -- "$config_dir/hosts/198.051.txt"
 # 12a. allowlist: precedes bans in the chain, overrides them without changing
 # them, rejects overlaps and survives reload.
 assert_ok 'reload before allowlist tests' "$test_nfban" reload >/dev/null
-assert_ok 'allow rule comes first' grep -Eq '^ip saddr @allowed(_next)? accept$' <<<"$(head -n 1 "$nft_state/chains/prerouting")"
+assert_eq 'iifname "lo" accept' "$(head -n 1 "$nft_state/chains/prerouting")" 'loopback rule comes first'
+assert_ok 'allow rule comes before bans' grep -Eq '^ip saddr @allowed(_next)? accept$' <<<"$(sed -n 2p "$nft_state/chains/prerouting")"
 "$test_nfban" block add 192.0.2.0/24 >/dev/null
 assert_ok 'allow host inside banned subnet' "$test_nfban" allow add 192.0.2.5 >/dev/null
 assert_ok 'allowed host is live' grep -Fxq 192.0.2.5 "$nft_state"/sets/allowed*
@@ -421,7 +452,7 @@ assert_ok 'block batch counts only allowlisted bans' grep -Eq '(^|[^0-9])1 liste
 
 assert_ok 'reload with allowlist' "$test_nfban" reload >/dev/null
 assert_eq $'10.9.0.0/16\n192.0.2.5\n198.51.100.7' "$(cat "$nft_state"/sets/allowed*)" 'reload loads allowlist'
-assert_ok 'allow rule still first after reload' grep -Eq '^ip saddr @allowed(_next)? accept$' <<<"$(head -n 1 "$nft_state/chains/prerouting")"
+assert_ok 'allow rule still before bans after reload' grep -Eq '^ip saddr @allowed(_next)? accept$' <<<"$(sed -n 2p "$nft_state/chains/prerouting")"
 out=$("$test_nfban" status)
 assert_ok 'status counts allowlist' grep -Fxq 'allowlisted=3' <<<"$out"
 
